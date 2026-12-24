@@ -96,6 +96,8 @@ class PlayerConnection(context: Context, private val client: SubsonicClient, pri
     private var remoteStamp = 0L
     /** Lokale Warteschlangen-Positionen in der Reihenfolge, in der sie an das Gerät geschickt wurden. */
     private var remoteOrder: List<Int> = emptyList()
+    /** Ob das Gerät die Warteschlange schon bekommen hat; vorher wirken „play“, „next“ usw. dort ins Leere. */
+    private var remoteSent = false
     private var pollJob: kotlinx.coroutines.Job? = null
     private val _remoteError = MutableStateFlow<String?>(null)
     val remoteError: StateFlow<String?> = _remoteError.asStateFlow()
@@ -138,11 +140,19 @@ class PlayerConnection(context: Context, private val client: SubsonicClient, pri
         remoteOrder = upcomingOrder(c)
         val ids = remoteOrder.map { c.getMediaItemAt(it).mediaId }
         if (ids.isEmpty()) return
+        remoteSent = true
         remotePlaying = true
         remoteElapsedMs = startPositionMs
         remoteStamp = System.currentTimeMillis()
         remoteCall {
-            play(it, ids)
+            try {
+                play(it, ids)
+            } catch (e: Exception) {
+                // Nicht angekommen: beim nächsten Play noch einmal schicken
+                remoteSent = false
+                remotePlaying = false
+                throw e
+            }
             if (startPositionMs > 5_000) command(it, "seek", startPositionMs / 1000.0)
         }
         update()
@@ -153,9 +163,13 @@ class PlayerConnection(context: Context, private val client: SubsonicClient, pri
         val c = controller ?: return
         val position = if (remote == null) c.currentPosition else positionMs
         val wasPlaying = if (remote == null) c.isPlaying else remotePlaying
-        if (remote != null) remoteCall { command(it, "stop") }
+        if (remote != null && remoteSent) remoteCall { command(it, "stop") }
         c.pause()
         remote = target
+        remoteSent = false
+        remotePlaying = false
+        remoteElapsedMs = position
+        remoteStamp = System.currentTimeMillis()
         if (c.mediaItemCount > 0 && wasPlaying) sendQueueToRemote(position) else update()
         pollJob?.cancel()
         pollJob = scope.launch {
@@ -163,8 +177,13 @@ class PlayerConnection(context: Context, private val client: SubsonicClient, pri
                 kotlinx.coroutines.delay(2_000)
                 val t = remote ?: break
                 val st = runCatching { backend?.state(t.id) }.getOrNull() ?: continue
-                remotePlaying = st.playing
                 remoteVolume = st.volume
+                // Solange nichts gesendet wurde, gilt die Stelle vom Handy
+                if (!remoteSent) {
+                    update()
+                    continue
+                }
+                remotePlaying = st.playing
                 remoteElapsedMs = st.elapsedMs
                 remoteStamp = System.currentTimeMillis()
                 // Aktuellen Titel in der App mitführen
@@ -181,8 +200,8 @@ class PlayerConnection(context: Context, private val client: SubsonicClient, pri
         val c = controller ?: return
         if (remote == null) return
         val position = positionMs
-        val wasPlaying = remotePlaying
-        remoteCall { command(it, "pause") }
+        val wasPlaying = remoteSent && remotePlaying
+        if (remoteSent) remoteCall { command(it, "pause") }
         pollJob?.cancel()
         remote = null
         remoteVolume = null
@@ -262,6 +281,7 @@ class PlayerConnection(context: Context, private val client: SubsonicClient, pri
     fun togglePlayPause() {
         val c = controller ?: return
         if (remote != null) {
+            if (!remoteSent) return sendQueueToRemote(positionMs)
             remotePlaying = !remotePlaying
             remoteStamp = System.currentTimeMillis()
             remoteCall { command(it, if (remotePlaying) "play" else "pause") }
@@ -280,6 +300,7 @@ class PlayerConnection(context: Context, private val client: SubsonicClient, pri
     fun next() {
         if (remote != null) {
             controller?.seekToNextMediaItem()
+            if (!remoteSent) return sendQueueToRemote()
             remoteElapsedMs = 0; remoteStamp = System.currentTimeMillis()
             remoteCall { command(it, "next") }
             return
@@ -290,6 +311,7 @@ class PlayerConnection(context: Context, private val client: SubsonicClient, pri
     fun previous() {
         if (remote != null) {
             controller?.seekToPreviousMediaItem()
+            if (!remoteSent) return sendQueueToRemote()
             remoteElapsedMs = 0; remoteStamp = System.currentTimeMillis()
             remoteCall { command(it, "previous") }
             return
@@ -300,6 +322,10 @@ class PlayerConnection(context: Context, private val client: SubsonicClient, pri
     fun seekTo(positionMs: Long) {
         if (remote != null) {
             remoteElapsedMs = positionMs; remoteStamp = System.currentTimeMillis()
+            if (!remoteSent) {
+                update()
+                return
+            }
             remoteCall { command(it, "seek", positionMs / 1000.0) }
             return
         }
